@@ -1,0 +1,19 @@
+[profile.default]
+src = "contracts"
+out = "out"
+libs = ["lib"]
+solc = "0.8.24"
+remappings = ["forge-std/=lib/forge-std/src/"]
+# Optimizer ON: willPay runs once per sponsored tx and the sponsor pays
+# for it, so we optimize for execution gas, not deploy size. runs=10000
+# was chosen 7 Dec 2026 after measuring 200/1000/10000/50000/100000:
+# warm approval 77,434 (200) / 77,356 (1000) / 76,606 (10000) /
+# 76,582 (50000, converged) — 10000 captures ~97% of the gain with a
+# smaller bytecode (15,134 vs 15,810 bytes; limit 24,576). See GAS-REPORT.md.
+optimizer = true
+optimizer_runs = 10000
+
+[invariant]
+runs = 256
+depth = 64
+fail_on_revert = true
