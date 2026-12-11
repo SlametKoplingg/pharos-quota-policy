@@ -29,13 +29,13 @@ contract QuotaPolicyTest is Test {
 
     function setUp() public {
         signer = vm.addr(SIGNER_KEY);
-        policy = new QuotaPolicy();
+        policy = new QuotaPolicy(address(0x6971878D08a820dCd2ac83a879752788aDE4F6C5));
         target = new DemoTarget();
         otherTarget = new DemoTarget();
         sel = DemoTarget.submit.selector;
         policy.setAllowlist(address(target), sel, true);
         policy.setVoucherSigner(signer);
-        policy.setCooldownSeconds(0); // isolated; see cooldown tests
+        policy.setCooldownEpochs(0); // isolated; see cooldown tests
         vm.deal(address(policy), 10 ether);
     }
 
@@ -93,7 +93,7 @@ contract QuotaPolicyTest is Test {
         returns (ISponsor.PaymentContext memory)
     {
         QuotaPolicy.Voucher memory v =
-            _voucher(s, t, s_, gas, vm.getBlockTimestamp() + 1 days, ++nonceCounter);
+            _voucher(s, t, s_, gas, policy.currentEpoch() + 1, ++nonceCounter);
         return _ctxWithVoucher(s, t, s_, gas, v, _sign(v, SIGNER_KEY));
     }
 
@@ -120,6 +120,8 @@ contract QuotaPolicyTest is Test {
     }
 
     function _willPay(ISponsor.PaymentContext memory ctx) internal returns (bool ok) {
+        // Native frame calls willPay as the recovered sender (fix 1).
+        vm.prank(ctx.sender);
         return policy.willPay(ctx);
     }
 
@@ -138,7 +140,7 @@ contract QuotaPolicyTest is Test {
         assertEq(gasUsed, 50_000);
         assertEq(txCount, 1);
         assertEq(policy.remainingDailyQuota(sender), 950_000);
-        assertEq(policy.remainingGlobalBudget(), 9_950_000);
+        assertEq(policy.remainingGlobalBudget(), 159_950_000); // 160M total, bucketed
         assertEq(policy.remainingTxCount(sender), 2);
     }
 
@@ -190,7 +192,8 @@ contract QuotaPolicyTest is Test {
     }
 
     function test_GlobalBudgetExhaustedDenied() public {
-        policy.setGlobalBudget(120_000);
+        // Bucketed budget (fix 3): total 16 x 120_000 => 120_000 per bucket.
+        policy.setGlobalBudget(16 * 120_000);
         (bool ok1) = _willPay(_signedCtx(sender, address(target), 100_000));
         assertTrue(ok1);
         ISponsor.PaymentContext memory ctx = _signedCtx(sender, address(target), 50_000);
@@ -214,15 +217,15 @@ contract QuotaPolicyTest is Test {
     }
 
     function test_OutsideActiveWindowDenied() public {
-        uint256 t0 = block.timestamp;
-        policy.setActiveWindow(t0 + 1 days, t0 + 2 days);
+        // Active window is an epoch range [start, end) (fix 3).
+        policy.setActiveWindow(2, 3);
         ISponsor.PaymentContext memory ctx = _signedCtx(sender, address(target), 50_000);
         (uint8 reason, ) = _reason(ctx);
         assertEq(reason, policy.REASON_OUTSIDE_ACTIVE_WINDOW());
-        vm.warp(t0 + 1 days); // inside the window
+        policy.bumpEpoch(); // epoch 2: inside the window
         (bool ok) = _willPay(_signedCtx(sender, address(target), 50_000));
         assertTrue(ok);
-        vm.warp(t0 + 2 days + 1); // past the end
+        policy.bumpEpoch(); // epoch 3: past the end
         ISponsor.PaymentContext memory ctx2 = _signedCtx(sender, address(target), 50_000);
         (uint8 reason2, ) = _reason(ctx2);
         assertEq(reason2, policy.REASON_OUTSIDE_ACTIVE_WINDOW());
@@ -241,12 +244,15 @@ contract QuotaPolicyTest is Test {
         assertTrue(ok2);
     }
 
-    function test_DailyQuotaResetsAfter24h() public {
+    function test_EpochQuotaResetsOnBump() public {
         (bool ok1) = _willPay(_signedCtx(sender, address(target), 300_000));
         assertTrue(ok1);
-        vm.warp(vm.getBlockTimestamp() + 25 hours);
+        policy.bumpEpoch(); // owner bumps once per day
+        (uint256 gasUsed, uint256 txCount, ) = policy.usage(sender);
+        assertEq(gasUsed, 0);
+        assertEq(txCount, 0);
         (bool ok2) = _willPay(_signedCtx(sender, address(target), 300_000));
-        assertTrue(ok2); // fresh window, full quota again
+        assertTrue(ok2); // fresh epoch, full quota again
     }
 
     function test_OnlyOwnerCanSetCaps() public {
@@ -276,7 +282,7 @@ contract QuotaPolicyTest is Test {
 
     function test_VoucherInvalidSignature() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, WRONG_KEY));
         (uint8 reason, ) = _reason(ctx);
@@ -287,7 +293,7 @@ contract QuotaPolicyTest is Test {
 
     function test_VoucherExpired() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp - 1, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, 0, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         (uint8 reason, ) = _reason(ctx);
@@ -308,7 +314,7 @@ contract QuotaPolicyTest is Test {
 
     function test_VoucherGasOverMax() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 40_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 40_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         (uint8 reason, ) = _reason(ctx);
@@ -320,7 +326,7 @@ contract QuotaPolicyTest is Test {
     function test_VoucherFieldMismatch() public {
         // Voucher is for otherTarget, ctx targets the allowlisted target.
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(otherTarget), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(otherTarget), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         (uint8 reason, ) = _reason(ctx);
@@ -345,16 +351,17 @@ contract QuotaPolicyTest is Test {
     // ---------- cooldown ----------
 
     function test_CooldownDeniedThenAllowed() public {
-        policy.setCooldownSeconds(60);
+        // Cooldown is epoch-granular (fix 3): 1 epoch between approvals.
+        policy.setCooldownEpochs(1);
         (bool ok1) = _willPay(_signedCtx(sender, address(target), 10_000));
         assertTrue(ok1);
-        assertEq(policy.cooldownRemaining(sender), 60);
+        assertEq(policy.cooldownRemaining(sender), 1);
         ISponsor.PaymentContext memory ctx = _signedCtx(sender, address(target), 10_000);
         (uint8 reason, ) = _reason(ctx);
         assertEq(reason, policy.REASON_COOLDOWN_ACTIVE());
         (bool ok2) = _willPay(ctx);
         assertFalse(ok2);
-        vm.warp(vm.getBlockTimestamp() + 61);
+        policy.bumpEpoch();
         assertEq(policy.cooldownRemaining(sender), 0);
         (bool ok3) = _willPay(_signedCtx(sender, address(target), 10_000));
         assertTrue(ok3);
@@ -362,33 +369,35 @@ contract QuotaPolicyTest is Test {
 
     // ---------- circuit breaker ----------
 
-    function test_BreakerTripsOnFastDrain() public {
-        policy.setBreakerThreshold(100_000);
+    function test_BreakerBucketExhaustsAndIsolates() public {
+        // Bucketed breaker (fix 3): total 16 x 100_000 => 100_000 per bucket.
+        policy.setBreakerThreshold(16 * 100_000);
         (bool ok1) = _willPay(_signedCtx(sender, address(target), 60_000));
         assertTrue(ok1);
-        // This request would push window spend to 120_000 > 100_000.
+        // This request would push the bucket window spend to 120_000 > 100_000.
         ISponsor.PaymentContext memory ctx = _signedCtx(sender, address(target), 60_000);
         (uint8 reason, ) = _reason(ctx);
         assertEq(reason, policy.REASON_CIRCUIT_BREAKER());
         vm.expectEmit(true, false, false, true, address(policy));
-        emit QuotaPolicy.CircuitBreakerTripped(120_000, 100_000, 1 hours);
+        emit QuotaPolicy.CircuitBreakerTripped(120_000, 100_000, 1);
         (bool ok2) = _willPay(ctx);
         assertFalse(ok2);
-        assertTrue(policy.paused());
-        // While paused, everything is denied with PAUSED.
-        ISponsor.PaymentContext memory ctx2 = _signedCtx(sender2, address(target), 10_000);
-        (uint8 reason2, ) = _reason(ctx2);
-        assertEq(reason2, policy.REASON_PAUSED());
-        // Owner unpauses (resets the breaker window) and approvals resume.
-        policy.unpause();
+        // No auto-pause: denial writes roll back under the native frame,
+        // so the bucket simply stays exhausted for its window. A sender
+        // in a DIFFERENT bucket is unaffected (no global hot slot).
         assertFalse(policy.paused());
+        assertTrue(policy.bucketOf(sender) != policy.bucketOf(sender2));
+        (bool okOther) = _willPay(_signedCtx(sender2, address(target), 60_000));
+        assertTrue(okOther);
+        // Next epoch the bucket window rolls over and approvals resume.
+        policy.bumpEpoch();
         (bool ok3) = _willPay(_signedCtx(sender, address(target), 60_000));
         assertTrue(ok3);
     }
 
     function test_BreakerDisabledWhenThresholdZero() public {
         policy.setBreakerThreshold(0);
-        policy.setGlobalBudget(10_000_000);
+        policy.setGlobalBudget(16 * 10_000_000); // 10M per bucket
         policy.setDailyGasQuota(10_000_000);
         policy.setMaxTxPerWindow(100);
         for (uint256 i = 0; i < 5; i++) {
@@ -399,10 +408,10 @@ contract QuotaPolicyTest is Test {
     }
 
     function test_BreakerWindowRollsOver() public {
-        policy.setBreakerThreshold(100_000);
+        policy.setBreakerThreshold(16 * 100_000);
         (bool ok1) = _willPay(_signedCtx(sender, address(target), 60_000));
         assertTrue(ok1);
-        vm.warp(vm.getBlockTimestamp() + 61 minutes); // past the 1h breaker window
+        policy.bumpEpoch(); // past the 1-epoch breaker window
         (bool ok2) = _willPay(_signedCtx(sender, address(target), 60_000));
         assertTrue(ok2); // fresh window, spend back to 60_000
         assertFalse(policy.paused());
@@ -411,9 +420,9 @@ contract QuotaPolicyTest is Test {
     // ---------- view functions ----------
 
     function test_ViewFunctions() public {
-        policy.setCooldownSeconds(60);
+        policy.setCooldownEpochs(1);
         assertEq(policy.remainingDailyQuota(sender), 1_000_000);
-        assertEq(policy.remainingGlobalBudget(), 10_000_000);
+        assertEq(policy.remainingGlobalBudget(), 160_000_000);
         assertEq(policy.remainingTxCount(sender), 3);
         assertEq(policy.cooldownRemaining(sender), 0);
         assertTrue(policy.isAllowlisted(address(target), sel));
@@ -422,9 +431,9 @@ contract QuotaPolicyTest is Test {
         (bool ok) = _willPay(_signedCtx(sender, address(target), 50_000));
         assertTrue(ok);
         assertEq(policy.remainingDailyQuota(sender), 950_000);
-        assertEq(policy.remainingGlobalBudget(), 9_950_000);
+        assertEq(policy.remainingGlobalBudget(), 159_950_000); // 160M total, bucketed
         assertEq(policy.remainingTxCount(sender), 2);
-        assertEq(policy.cooldownRemaining(sender), 60);
+        assertEq(policy.cooldownRemaining(sender), 1);
     }
 
     function test_PreviewMatchesWillPayAndDoesNotMutate() public {
@@ -447,7 +456,7 @@ contract QuotaPolicyTest is Test {
         assertEq(policy.checkVoucher(good), policy.REASON_OK());
         // Bad signature (wrong key): INVALID on both.
         QuotaPolicy.Voucher memory vBad =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory badSig =
             _ctxWithVoucher(sender, address(target), sel, 50_000, vBad, _sign(vBad, WRONG_KEY));
         assertEq(policy.checkVoucher(badSig), policy.REASON_VOUCHER_INVALID());
@@ -455,7 +464,7 @@ contract QuotaPolicyTest is Test {
         assertEq(reasonBad, policy.REASON_VOUCHER_INVALID());
         // Expired: EXPIRED on both.
         QuotaPolicy.Voucher memory vExp =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp - 1, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, 0, ++nonceCounter);
         ISponsor.PaymentContext memory expired =
             _ctxWithVoucher(sender, address(target), sel, 50_000, vExp, _sign(vExp, SIGNER_KEY));
         assertEq(policy.checkVoucher(expired), policy.REASON_VOUCHER_EXPIRED());
@@ -479,10 +488,11 @@ contract QuotaPolicyTest is Test {
     function test_ConcurrentMicroPoolAccounting() public {
         // Isolate pure accounting: no vouchers, no cooldown, breaker off.
         policy.setVoucherRequired(false);
-        policy.setCooldownSeconds(0);
+        policy.setCooldownEpochs(0);
         policy.setBreakerThreshold(0);
-        policy.setGlobalBudget(500_000); // total pool
-        // dailyQuota 200_000 and maxTx 3 per sender stay at defaults.
+        // Bucketed pool (fix 3): total 16 x 120_000 => 120_000 per bucket.
+        // Senders 0xA001..0xA005 sit in distinct buckets 1..5.
+        policy.setGlobalBudget(16 * 120_000);
 
         address[5] memory senders = [
             address(0xA001),
@@ -492,32 +502,31 @@ contract QuotaPolicyTest is Test {
             address(0xA005)
         ];
         uint256 approved;
-        // Round-robin: 5 senders x 3 rounds x 60_000 gas = 900_000 requested
-        // against a 500_000 pool. Only 8 requests (480_000) can be approved.
+        // Round-robin: 5 senders x 3 rounds x 60_000 gas. Each bucket
+        // fits exactly 2 approvals (120_000), so round 3 is denied for
+        // every sender: 10 approvals, 600_000 total.
         for (uint256 r = 0; r < 3; r++) {
             for (uint256 i = 0; i < 5; i++) {
-                (bool ok) = policy.willPay(_bareCtx(senders[i], address(target), 60_000));
+                (bool ok) = _willPay(_bareCtx(senders[i], address(target), 60_000));
                 if (ok) approved++;
             }
         }
-        assertEq(approved, 8);
-        assertEq(policy.globalGasUsed(), 480_000);
+        assertEq(approved, 10);
+        assertEq(policy.globalGasUsed(), 600_000);
 
-        // Per-sender accounting: senders 1-3 got 2 txs each, senders 4-5 got 1.
         uint256 total;
-        uint256[5] memory expectedGas = [uint256(120_000), 120_000, 120_000, 60_000, 60_000];
-        uint256[5] memory expectedTx = [uint256(2), 2, 2, 1, 1];
         for (uint256 i = 0; i < 5; i++) {
             (uint256 g, uint256 c, ) = policy.usage(senders[i]);
-            assertEq(g, expectedGas[i]);
-            assertEq(c, expectedTx[i]);
+            assertEq(g, 120_000);
+            assertEq(c, 2);
+            assertEq(policy.bucketGasUsed(policy.bucketOf(senders[i])), 120_000);
             total += g;
         }
         // No double-counting, no leakage: per-sender sum == global spend.
         assertEq(total, policy.globalGasUsed());
-        assertEq(total, 480_000);
+        assertLe(policy.globalGasUsed(), policy.globalBudget());
 
-        // Pool is now exhausted: every further request is denied (budget).
+        // Every bucket is exhausted: further requests denied (budget).
         ISponsor.PaymentContext memory ctx = _bareCtx(senders[0], address(target), 60_000);
         (uint8 reason, ) = _reason(ctx);
         assertEq(reason, policy.REASON_GLOBAL_BUDGET_EXHAUSTED());

@@ -43,13 +43,13 @@ contract Round10Test is Test {
 
     function setUp() public {
         signer = vm.addr(SIGNER_KEY);
-        policy = new QuotaPolicy();
+        policy = new QuotaPolicy(address(0x6971878D08a820dCd2ac83a879752788aDE4F6C5));
         target = new DemoTarget();
         otherTarget = new DemoTarget();
         sel = DemoTarget.submit.selector;
         policy.setAllowlist(address(target), sel, true);
         policy.setVoucherSigner(signer);
-        policy.setCooldownSeconds(0);
+        policy.setCooldownEpochs(0);
         vm.deal(address(policy), 10 ether);
     }
 
@@ -95,7 +95,7 @@ contract Round10Test is Test {
 
     function _signedCtx(address s, address t, uint256 gas) internal returns (ISponsor.PaymentContext memory) {
         QuotaPolicy.Voucher memory v =
-            _voucher(s, t, sel, gas, vm.getBlockTimestamp() + 1 days, ++nonceCounter);
+            _voucher(s, t, sel, gas, policy.currentEpoch() + 1, ++nonceCounter);
         return _ctxWithVoucher(s, t, sel, gas, v, _sign(v, SIGNER_KEY));
     }
 
@@ -114,6 +114,11 @@ contract Round10Test is Test {
         });
     }
 
+    function _wp(ISponsor.PaymentContext memory ctx) internal returns (bool ok) {
+        vm.prank(ctx.sender);
+        return policy.willPay(ctx);
+    }
+
     function _reason(ISponsor.PaymentContext memory ctx) internal view returns (uint8) {
         (uint8 reason, ) = policy.previewWillPay(ctx);
         return reason;
@@ -124,11 +129,11 @@ contract Round10Test is Test {
     function test_CapBeforeStage1_ExpiredVoucherReportsCap() public {
         // Expired voucher AND over the per-tx cap: the cap fires first now.
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 400_000, block.timestamp - 1, ++nonceCounter);
+            _voucher(sender, address(target), sel, 400_000, 0, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 300_001, v, _sign(v, SIGNER_KEY));
         assertEq(_reason(ctx), policy.REASON_PER_TX_GAS_CAP_EXCEEDED());
-        (bool ok) = policy.willPay(ctx);
+        (bool ok) = _wp(ctx);
         assertFalse(ok);
     }
 
@@ -136,13 +141,13 @@ contract Round10Test is Test {
         ISponsor.PaymentContext memory ctx = _bareCtx(sender, address(target), 300_001);
         ctx.payerData = hex"deadbeef";
         assertEq(_reason(ctx), policy.REASON_PER_TX_GAS_CAP_EXCEEDED());
-        (bool ok) = policy.willPay(ctx);
+        (bool ok) = _wp(ctx);
         assertFalse(ok);
     }
 
     function test_ExpiredUnderCapStillExpired() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp - 1, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, 0, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         assertEq(_reason(ctx), policy.REASON_VOUCHER_EXPIRED());
@@ -151,7 +156,7 @@ contract Round10Test is Test {
     function test_MismatchUnderCapStillInvalid() public {
         // Voucher bound to otherTarget, ctx targets the allowlisted one.
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(otherTarget), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(otherTarget), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         assertEq(_reason(ctx), policy.REASON_VOUCHER_INVALID());
@@ -168,7 +173,7 @@ contract Round10Test is Test {
         // valid for the clean fields — but stage 1's raw-word comparison
         // must fail closed with INVALID, not revert and not approve.
         assertEq(_reason(ctx), policy.REASON_VOUCHER_INVALID());
-        (bool ok) = policy.willPay(ctx);
+        (bool ok) = _wp(ctx);
         assertFalse(ok);
     }
 
@@ -178,7 +183,7 @@ contract Round10Test is Test {
         pd[68] = 0xFF; // first byte AFTER the 4-byte selector (bytes 64..68)
         ctx.payerData = pd;
         assertEq(_reason(ctx), policy.REASON_VOUCHER_INVALID());
-        (bool ok) = policy.willPay(ctx);
+        (bool ok) = _wp(ctx);
         assertFalse(ok);
     }
 
@@ -186,7 +191,7 @@ contract Round10Test is Test {
 
     function test_HighSValidSignatureDeniedButEcrecoverAccepts() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         bytes32 digest = policy.voucherDigest(v);
         (uint8 vv, bytes32 r, bytes32 s) = vm.sign(SIGNER_KEY, digest);
         // Malleate: s' = n - s, v' = v ^ 1. ecrecover accepts both forms
@@ -199,7 +204,7 @@ contract Round10Test is Test {
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, sigHigh);
         assertEq(_reason(ctx), policy.REASON_VOUCHER_INVALID(), "policy must reject high-s");
-        (bool ok) = policy.willPay(ctx);
+        (bool ok) = _wp(ctx);
         assertFalse(ok);
     }
 
@@ -209,7 +214,7 @@ contract Round10Test is Test {
         // v = 29: no valid v. Must be VOUCHER_INVALID (same as a
         // wrong-key well-formed signature, which fails ecrecover).
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         bytes32 digest = policy.voucherDigest(v);
         (uint8 vv, bytes32 r, bytes32 s) = vm.sign(SIGNER_KEY, digest);
         ISponsor.PaymentContext memory badV =
@@ -231,9 +236,9 @@ contract Round10Test is Test {
         // Constructor defaults read back exactly.
         assertEq(policy.dailyGasQuota(), 1_000_000);
         assertEq(policy.perTxGasCap(), 300_000);
-        assertEq(policy.globalBudget(), 10_000_000);
+        assertEq(policy.globalBudget(), 160_000_000); // 10M per bucket x16
         assertEq(policy.maxTxPerWindow(), 3);
-        assertEq(policy.cooldownSeconds(), 0); // setUp disables it (constructor default is 60)
+        assertEq(policy.cooldownEpochs(), 0); // constructor default: sub-epoch cooldown is not deterministic
         assertEq(policy.activeWindowStart(), 0);
         assertEq(policy.activeWindowEnd(), 0);
         assertFalse(policy.paused());
@@ -247,8 +252,9 @@ contract Round10Test is Test {
         assertEq(policy.dailyGasQuota(), 123_456);
         policy.setMaxTxPerWindow(9);
         assertEq(policy.maxTxPerWindow(), 9);
-        policy.setCooldownSeconds(7);
-        assertEq(policy.cooldownSeconds(), 7);
+        policy.setCooldownEpochs(7);
+        assertEq(policy.cooldownEpochs(), 7);
+        assertEq(policy.cooldownSeconds(), 7); // legacy alias, value is epochs
         assertEq(policy.maxTxPerWindow(), 9);
         policy.setActiveWindow(1_000, 2_000);
         assertEq(policy.activeWindowStart(), 1_000);

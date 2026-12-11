@@ -8,8 +8,9 @@ import {ISponsor} from "../contracts/interfaces/ISponsor.sol";
 
 /// @title Invariant tests — quota accounting under fuzzed willPay sequences
 /// @notice A handler fuzzes sequences of willPay calls (random senders,
-///         targets, selectors, gas amounts, voucher on/off, time warps) and
-///         the test asserts the accounting invariants hold after every run.
+///         targets, selectors, gas amounts, voucher on/off, epoch bumps)
+///         and the test asserts the accounting invariants hold after
+///         every run. (Fix 3: quotas are epoch-based, not time-based.)
 ///
 /// Invariants proved:
 ///  (a) total approved gas never exceeds the global budget.
@@ -19,17 +20,16 @@ import {ISponsor} from "../contracts/interfaces/ISponsor.sol";
 ///      IN-HANDLER per call (usage + globalGasUsed + the voucher-nonce
 ///      bit are snapshotted before the call and asserted unchanged on
 ///      denial). Voucher nonces burn on APPROVAL only.
-///  (e) sum of per-sender usage equals globalGasUsed.
+///  (e) sum of per-sender CUMULATIVE usage equals globalGasUsed.
 ///  (f) cooldown respected — checked IN-HANDLER per approval (no two
-///      approvals for the same sender within the cooldown window).
+///      approvals for the same sender within the cooldown epochs).
 ///
 /// SCOPE NOTES (read before extending):
-///  - The handler caps the TOTAL time warp at 12h, so no per-sender
-///    daily window ever resets during a fuzz run (the window is 24h).
-///    This is what makes (e) meaningful: globalGasUsed is cumulative
-///    while per-sender usage is per-window, so a window reset would
-///    break the equality BY DESIGN. The daily-reset logic itself is
-///    unit-tested (test_DailyQuotaResetsAfter24h).
+///  - Epoch bumps reset per-sender per-epoch usage (ghost mirrors this)
+///    while globalGasUsed is cumulative; invariant (e) therefore sums
+///    the handler's cumulative ghost, and (b) checks the per-epoch
+///    ghost against on-chain usage. Epoch-reset logic itself is also
+///    unit-tested (test_EpochQuotaResetsOnBump).
 ///  - The circuit breaker is DISABLED (threshold 0) so it never pauses
 ///    the contract mid-run and starves the approval coverage. The
 ///    breaker is unit-tested separately (test_CircuitBreaker*).
@@ -55,7 +55,7 @@ contract InvariantsTest is Test {
         targetContract(address(handler));
         bytes4[] memory selectors = new bytes4[](3);
         selectors[0] = InvariantHandler.sponsoredCall.selector;
-        selectors[1] = InvariantHandler.warpTime.selector;
+        selectors[1] = InvariantHandler.bumpEpoch.selector;
         selectors[2] = InvariantHandler.setVoucherRequired.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
     }
@@ -83,14 +83,14 @@ contract InvariantsTest is Test {
         assertLe(handler.ghostMaxApproved(), policy.perTxGasCap(), "an approved tx exceeded the per-tx cap");
     }
 
-    /// (e) Sum of per-sender usage equals globalGasUsed (and the ghost total).
+    /// (e) Sum of per-sender cumulative usage equals globalGasUsed.
     function invariant_UsageSumEqualsGlobal() public view {
         uint256 sum;
         for (uint256 i = 0; i < handler.numSenders(); i++) {
-            sum += handler.ghostUsage(handler.senderAt(i));
+            sum += handler.ghostCumulative(handler.senderAt(i));
         }
-        assertEq(sum, policy.globalGasUsed(), "sum of per-sender usage != globalGasUsed");
-        assertEq(sum, handler.ghostTotalApproved(), "sum of per-sender usage != ghost total");
+        assertEq(sum, policy.globalGasUsed(), "sum of cumulative usage != globalGasUsed");
+        assertEq(sum, handler.ghostTotalApproved(), "sum of cumulative usage != ghost total");
     }
 }
 
@@ -105,29 +105,24 @@ contract InvariantHandler is Test {
     uint256 internal signerKey;
 
     address[] internal senders;
-    mapping(address => uint256) internal _ghostUsage;
+    mapping(address => uint256) internal _ghostUsage; // current epoch
+    mapping(address => uint256) internal _ghostCumulative; // all epochs
     uint256 internal _ghostTotalApproved;
     uint256 internal _ghostMaxApproved;
-    uint256 internal _totalWarped;
     uint256 internal _nonceCounter;
-
-    /// Total time warp cap: 12h < the 24h daily window, so no per-sender
-    /// window ever resets mid-run (see the test header).
-    uint256 internal constant MAX_TOTAL_WARP = 12 hours;
-    uint256 internal constant MAX_WARP_PER_CALL = 30 minutes;
 
     constructor(uint256 _signerKey) {
         signerKey = _signerKey;
         // The handler deploys the policy, so it IS the owner (its
         // setVoucherRequired fuzz function passes onlyOwner).
-        policy = new QuotaPolicy();
+        policy = new QuotaPolicy(address(0x6971878D08a820dCd2ac83a879752788aDE4F6C5));
         targetA = address(new DemoTarget());
         targetB = address(new DemoTarget());
-        // Config chosen for good fuzz coverage: daily quota 1M, per-tx
-        // cap 300k, budget 10M (the contract defaults); max 10 tx per
-        // sender per window (so the tx-count rule can bind but rarely
-        // starves approvals); cooldown 60s; breaker OFF (see header).
+        // Config chosen for good fuzz coverage: epoch quota 1M, per-tx
+        // cap 300k, budget 160M total / 10M per bucket (defaults); max
+        // 10 tx per sender per epoch; cooldown 1 epoch; breaker OFF.
         policy.setMaxTxPerWindow(10);
+        policy.setCooldownEpochs(1);
         policy.setBreakerThreshold(0);
         policy.setAllowlist(targetA, DemoTarget.submit.selector, true);
         policy.setAllowlist(targetB, DemoTarget.submit.selector, true);
@@ -169,6 +164,10 @@ contract InvariantHandler is Test {
         return _ghostUsage[s];
     }
 
+    function ghostCumulative(address s) external view returns (uint256) {
+        return _ghostCumulative[s];
+    }
+
     function ghostTotalApproved() external view returns (uint256) {
         return _ghostTotalApproved;
     }
@@ -179,15 +178,12 @@ contract InvariantHandler is Test {
 
     // ---- fuzzable functions (restricted via targetSelector) ----
 
-    /// Advance chain time by up to 30 minutes (total capped at 12h).
-    function warpTime(uint256 secs) public {
-        uint256 w = secs % MAX_WARP_PER_CALL;
-        if (_totalWarped + w > MAX_TOTAL_WARP) {
-            w = MAX_TOTAL_WARP > _totalWarped ? MAX_TOTAL_WARP - _totalWarped : 0;
-        }
-        if (w > 0) {
-            vm.warp(block.timestamp + w);
-            _totalWarped += w;
+    /// Advance one epoch (handler owns the policy). Per-epoch ghost
+    /// usage resets, mirroring the contract; cumulative ghost does not.
+    function bumpEpoch() public {
+        policy.bumpEpoch();
+        for (uint256 i = 0; i < senders.length; i++) {
+            _ghostUsage[senders[i]] = 0;
         }
     }
 
@@ -196,18 +192,18 @@ contract InvariantHandler is Test {
         policy.setVoucherRequired(required);
     }
 
-    /// One fuzzed willPay call: random sender / target / gas / warp /
-    /// voucher. Asserts (d) and (f) around the call; updates ghost state
-    /// on approval.
+    /// One fuzzed willPay call: random sender / target / gas / voucher.
+    /// Asserts (d) and (f) around the call; updates ghost state on
+    /// approval. `epochSeed` occasionally bumps the epoch first.
     function sponsoredCall(
         uint256 senderSeed,
         uint256 gasSeed,
-        uint256 warpSeed,
+        uint256 epochSeed,
         uint256 targetSeed,
         bool useVoucher
     ) public {
-        // 1. Warp time (bounded; total capped so no daily window resets).
-        warpTime(warpSeed);
+        // 1. Occasionally roll the epoch (1 in 4 calls).
+        if (epochSeed % 4 == 0) bumpEpoch();
 
         // 2. Pick sender / target / gas.
         address sender = senders[senderSeed % senders.length];
@@ -240,7 +236,7 @@ contract InvariantHandler is Test {
                 target: target,
                 selector: sel,
                 maxGas: gasLimit,
-                expiry: block.timestamp + 1 days,
+                expiry: policy.currentEpoch() + 1,
                 nonce: nonce
             });
             bytes32 digest = policy.voucherDigest(v);
@@ -282,23 +278,25 @@ contract InvariantHandler is Test {
         (uint256 usageBefore, , ) = policy.usage(sender);
         uint256 globalBefore = policy.globalGasUsed();
         bool nonceUsedBefore = (useVoucher && voucherWasRequired) ? policy.usedVoucherNonces(nonce) : false;
-        uint256 lastOnChain = policy.lastSponsoredAt(sender);
+        uint256 lastEpochOnChain = policy.lastSponsoredEpoch(sender);
 
-        // 5. Call willPay.
+        // 5. Call willPay as the sender (native-frame binding, fix 1).
+        vm.prank(sender);
         (bool approved) = policy.willPay(ctx);
 
         if (approved) {
-            // (f) Cooldown respected: this approval must be at least
-            // `cooldownSeconds` after the sender's previous approval
-            // (or it is the sender's first approval, lastOnChain == 0).
-            if (lastOnChain != 0) {
+            // (f) Cooldown respected: this approval's epoch must be at
+            // least `cooldownEpochs` after the sender's previous one
+            // (or it is the sender's first approval, last == 0).
+            if (lastEpochOnChain != 0) {
                 require(
-                    block.timestamp >= lastOnChain + policy.cooldownSeconds(),
-                    "invariant (f): two approvals within cooldown"
+                    policy.currentEpoch() >= lastEpochOnChain + policy.cooldownEpochs(),
+                    "invariant (f): two approvals within cooldown epochs"
                 );
             }
             // Update ghost state.
             _ghostUsage[sender] += gasLimit;
+            _ghostCumulative[sender] += gasLimit;
             _ghostTotalApproved += gasLimit;
             if (gasLimit > _ghostMaxApproved) _ghostMaxApproved = gasLimit;
             // The voucher nonce must now be burned (approval consumes

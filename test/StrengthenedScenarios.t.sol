@@ -37,13 +37,13 @@ contract StrengthenedScenariosTest is Test {
 
     function setUp() public {
         signer = vm.addr(SIGNER_KEY);
-        policy = new QuotaPolicy();
+        policy = new QuotaPolicy(address(0x6971878D08a820dCd2ac83a879752788aDE4F6C5));
         target = new DemoTarget();
         otherTarget = new DemoTarget();
         sel = DemoTarget.submit.selector;
         policy.setAllowlist(address(target), sel, true);
         policy.setVoucherSigner(signer);
-        policy.setCooldownSeconds(0); // isolated; cooldown has its own tests
+        policy.setCooldownEpochs(0); // isolated; cooldown has its own tests
         vm.deal(address(policy), 10 ether);
     }
 
@@ -97,7 +97,7 @@ contract StrengthenedScenariosTest is Test {
         returns (ISponsor.PaymentContext memory)
     {
         QuotaPolicy.Voucher memory v =
-            _voucher(s, t, s_, gas, vm.getBlockTimestamp() + 1 days, ++nonceCounter);
+            _voucher(s, t, s_, gas, policy.currentEpoch() + 1, ++nonceCounter);
         return _ctxWithVoucher(s, t, s_, gas, v, _sign(v, SIGNER_KEY));
     }
 
@@ -125,6 +125,11 @@ contract StrengthenedScenariosTest is Test {
 
     function _reason(ISponsor.PaymentContext memory ctx) internal view returns (uint8 reason, uint256 amount) {
         return policy.previewWillPay(ctx);
+    }
+
+    function _wp(ISponsor.PaymentContext memory ctx) internal returns (bool ok) {
+        vm.prank(ctx.sender); // native frame calls as the recovered sender
+        return policy.willPay(ctx);
     }
 
     // =====================================================================
@@ -156,7 +161,7 @@ contract StrengthenedScenariosTest is Test {
         // --- Sponsored: same args, through willPay. Same target result. ---
         vm.expectEmit(true, true, true, true, address(policy));
         emit QuotaPolicy.SponsorshipApproved(sender, address(target), sel, 50_000, 50_000 * 1 gwei);
-        (bool ok) = policy.willPay(_signedCtx(sender, address(target), 50_000));
+        (bool ok) = _wp(_signedCtx(sender, address(target), 50_000));
         assertTrue(ok);
         (uint256 g1, uint256 c1, ) = policy.usage(sender);
         assertEq(g1, 50_000, "sponsored path records exactly the requested gas");
@@ -190,7 +195,7 @@ contract StrengthenedScenariosTest is Test {
         // Exact event: SponsorshipApproved(sender, target, selector, 50_000, 50_000 * 1 gwei).
         vm.expectEmit(true, true, true, true, address(policy));
         emit QuotaPolicy.SponsorshipApproved(sender, address(target), sel, 50_000, 50_000 * 1 gwei);
-        (bool ok) = policy.willPay(_signedCtx(sender, address(target), 50_000));
+        (bool ok) = _wp(_signedCtx(sender, address(target), 50_000));
         assertTrue(ok);
 
         // Policy-level balances: willPay itself moves no ETH (billing is
@@ -201,7 +206,7 @@ contract StrengthenedScenariosTest is Test {
 
         // Quota accounting is exact, not approximate.
         assertEq(policy.remainingDailyQuota(sender), 950_000);
-        assertEq(policy.remainingGlobalBudget(), 9_950_000);
+        assertEq(policy.remainingGlobalBudget(), 159_950_000);
         assertEq(policy.remainingTxCount(sender), 2);
 
         // Preflight agrees with the real decision (reviewers can pre-check).
@@ -223,19 +228,19 @@ contract StrengthenedScenariosTest is Test {
         policy.setBreakerThreshold(0); // 300k approvals would trip the 500k breaker
         // Drain to exactly 0: 300_000 + 300_000 + 300_000 + 99_999 + 1
         // == 1_000_000 == daily quota.
-        (bool ok1) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        (bool ok1) = _wp(_signedCtx(sender, address(target), 300_000));
         assertTrue(ok1);
         assertEq(policy.remainingDailyQuota(sender), 700_000);
-        (bool ok2) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        (bool ok2) = _wp(_signedCtx(sender, address(target), 300_000));
         assertTrue(ok2);
         assertEq(policy.remainingDailyQuota(sender), 400_000);
-        (bool ok3) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        (bool ok3) = _wp(_signedCtx(sender, address(target), 300_000));
         assertTrue(ok3);
         assertEq(policy.remainingDailyQuota(sender), 100_000);
-        (bool ok4) = policy.willPay(_signedCtx(sender, address(target), 99_999));
+        (bool ok4) = _wp(_signedCtx(sender, address(target), 99_999));
         assertTrue(ok4);
         assertEq(policy.remainingDailyQuota(sender), 1, "one gas unit of quota left");
-        (bool ok5) = policy.willPay(_signedCtx(sender, address(target), 1));
+        (bool ok5) = _wp(_signedCtx(sender, address(target), 1));
         assertTrue(ok5, "the last gas unit of quota is still usable");
         assertEq(policy.remainingDailyQuota(sender), 0, "quota drained to exactly 0");
 
@@ -247,14 +252,14 @@ contract StrengthenedScenariosTest is Test {
         emit QuotaPolicy.SponsorshipDenied(
             sender, address(target), sel, 1, policy.REASON_DAILY_GAS_QUOTA_EXCEEDED()
         );
-        (bool okDenied) = policy.willPay(deniedCtx);
+        (bool okDenied) = _wp(deniedCtx);
         assertFalse(okDenied);
         (uint256 gasUsed, , ) = policy.usage(sender);
         assertEq(gasUsed, 1_000_000, "denial consumed nothing");
 
         // Fresh sender, same call: SUCCEEDS — the denial was quota, not a
         // broken contract or a bad target.
-        (bool okFresh) = policy.willPay(_signedCtx(sender2, address(target), 1));
+        (bool okFresh) = _wp(_signedCtx(sender2, address(target), 1));
         assertTrue(okFresh, "fresh sender with fresh quota must succeed");
         (uint256 gFresh, , ) = policy.usage(sender2);
         assertEq(gFresh, 1);
@@ -270,26 +275,26 @@ contract StrengthenedScenariosTest is Test {
     function test_S4_PerTxCapBracket() public {
         // Isolate the cap rule from every other rule.
         policy.setDailyGasQuota(10_000_000);
-        policy.setGlobalBudget(10_000_000);
+        policy.setGlobalBudget(16 * 10_000_000); // 10M per bucket
         policy.setMaxTxPerWindow(100);
         policy.setBreakerThreshold(0);
 
-        (bool okUnder) = policy.willPay(_signedCtx(sender, address(target), 299_999));
+        (bool okUnder) = _wp(_signedCtx(sender, address(target), 299_999));
         assertTrue(okUnder, "1 gas under the cap must pass");
-        (bool okAt) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        (bool okAt) = _wp(_signedCtx(sender, address(target), 300_000));
         assertTrue(okAt, "exactly at the cap must pass");
 
         ISponsor.PaymentContext memory overCtx = _signedCtx(sender, address(target), 300_001);
         (uint8 reason, ) = _reason(overCtx);
         assertEq(reason, policy.REASON_PER_TX_GAS_CAP_EXCEEDED());
-        (bool okOver) = policy.willPay(overCtx);
+        (bool okOver) = _wp(overCtx);
         assertFalse(okOver, "1 gas over the cap must fail");
         (uint256 gasUsed, , ) = policy.usage(sender);
         assertEq(gasUsed, 599_999, "denial consumed nothing; approvals sum exactly");
 
         // Admin lowers the cap: the boundary moves with it.
         policy.setPerTxGasCap(200_000);
-        (bool okNewAt) = policy.willPay(_signedCtx(sender, address(target), 200_000));
+        (bool okNewAt) = _wp(_signedCtx(sender, address(target), 200_000));
         assertTrue(okNewAt, "exactly at the NEW cap must pass");
         ISponsor.PaymentContext memory overNew = _signedCtx(sender, address(target), 200_001);
         (uint8 reasonNew, ) = _reason(overNew);
@@ -311,20 +316,20 @@ contract StrengthenedScenariosTest is Test {
             _signedCtx(sender, address(target), bytes4(0xdeadbeef), 50_000);
         (uint8 r1, ) = _reason(wrongSel);
         assertEq(r1, policy.REASON_TARGET_NOT_ALLOWLISTED());
-        (bool ok1) = policy.willPay(wrongSel);
+        (bool ok1) = _wp(wrongSel);
         assertFalse(ok1);
 
         // Direction 2: non-allowlisted target, correct selector.
         ISponsor.PaymentContext memory wrongTarget = _signedCtx(sender, address(otherTarget), 50_000);
         (uint8 r2, ) = _reason(wrongTarget);
         assertEq(r2, policy.REASON_TARGET_NOT_ALLOWLISTED());
-        (bool ok2) = policy.willPay(wrongTarget);
+        (bool ok2) = _wp(wrongTarget);
         assertFalse(ok2);
 
         // Owner adds the other target: the SAME tx now succeeds.
         policy.setAllowlist(address(otherTarget), sel, true);
         assertTrue(policy.isAllowlisted(address(otherTarget), sel));
-        (bool ok3) = policy.willPay(_signedCtx(sender, address(otherTarget), 50_000));
+        (bool ok3) = _wp(_signedCtx(sender, address(otherTarget), 50_000));
         assertTrue(ok3, "admin-added target must be sponsored");
         (uint256 gasUsed, , ) = policy.usage(sender);
         assertEq(gasUsed, 50_000, "only the approved tx consumed quota");
@@ -351,7 +356,7 @@ contract StrengthenedScenariosTest is Test {
 
         // Simulate the protocol flow: willPay approves FIRST, then the app
         // call executes and reverts. Quota was already recorded.
-        (bool ok) = policy.willPay(_signedCtx(sender, address(target), 50_000));
+        (bool ok) = _wp(_signedCtx(sender, address(target), 50_000));
         assertTrue(ok);
         (uint256 gasBefore, uint256 txBefore, ) = policy.usage(sender);
         assertEq(gasBefore, 50_000);
@@ -374,7 +379,7 @@ contract StrengthenedScenariosTest is Test {
         ISponsor.PaymentContext memory deniedCtx = _signedCtx(sender, address(target), 300_001);
         (uint8 reason, ) = _reason(deniedCtx);
         assertEq(reason, policy.REASON_PER_TX_GAS_CAP_EXCEEDED());
-        (bool okDenied) = policy.willPay(deniedCtx);
+        (bool okDenied) = _wp(deniedCtx);
         assertFalse(okDenied);
         (uint256 gasFinal, uint256 txFinal, ) = policy.usage(sender);
         assertEq(gasFinal, 50_000, "denial consumed nothing");
@@ -390,9 +395,11 @@ contract StrengthenedScenariosTest is Test {
 
     function test_S7_MicroPoolEnlarged() public {
         policy.setVoucherRequired(false);
-        policy.setCooldownSeconds(0);
+        policy.setCooldownEpochs(0);
         policy.setBreakerThreshold(0);
-        policy.setGlobalBudget(500_000); // total pool
+        // Bucketed pool (fix 3): total 16 x 100_000 => 100_000 per bucket.
+        // Senders 0xA001..0xA008 sit in distinct buckets 1..8.
+        policy.setGlobalBudget(16 * 100_000);
 
         address[8] memory senders = [
             address(0xA001),
@@ -407,43 +414,28 @@ contract StrengthenedScenariosTest is Test {
         uint256 approved;
         for (uint256 r = 0; r < 4; r++) {
             for (uint256 i = 0; i < 8; i++) {
-                (bool ok) = policy.willPay(_bareCtx(senders[i], address(target), 50_000));
+                (bool ok) = _wp(_bareCtx(senders[i], address(target), 50_000));
                 if (ok) approved++;
             }
         }
-        // Round 1: 8 approvals (400_000). Round 2: 2 more (500_000 exactly).
-        // Everything after is denied: the pool is exhausted, exactly.
-        assertEq(approved, 10, "exactly 10 x 50_000 fit in a 500_000 pool");
-        assertEq(policy.globalGasUsed(), 500_000);
+        // Each bucket fits exactly 2 x 50_000: 16 approvals, 800_000 total.
+        assertEq(approved, 16, "exactly 2 x 50_000 per bucket x 8 buckets");
+        assertEq(policy.globalGasUsed(), 800_000);
 
-        // Per-sender accounting: senders 1-2 got 2 txs, senders 3-8 got 1.
         uint256 total;
-        uint256[8] memory expectedGas = [
-            uint256(100_000),
-            100_000,
-            50_000,
-            50_000,
-            50_000,
-            50_000,
-            50_000,
-            50_000
-        ];
-        uint256[8] memory expectedTx = [uint256(2), 2, 1, 1, 1, 1, 1, 1];
         for (uint256 i = 0; i < 8; i++) {
             (uint256 g, uint256 c, ) = policy.usage(senders[i]);
-            assertEq(g, expectedGas[i]);
-            assertEq(c, expectedTx[i]);
+            assertEq(g, 100_000);
+            assertEq(c, 2);
             total += g;
-            // Flood invariant: no sender ever broke another rule.
-            assertLe(g, policy.dailyGasQuota(), "per-sender daily quota never exceeded");
+            assertLe(g, policy.dailyGasQuota(), "per-sender epoch quota never exceeded");
             assertLe(c, policy.maxTxPerWindow(), "per-sender tx-count window never exceeded");
         }
-        // No double-counting, no leakage: per-sender sum == global spend.
         assertEq(total, policy.globalGasUsed());
-        assertEq(total, 500_000);
+        assertEq(total, 800_000);
         assertLe(policy.globalGasUsed(), policy.globalBudget(), "spend never exceeds the pool");
 
-        // Pool exhausted: every further request is denied (budget reason).
+        // Buckets exhausted: further requests denied (budget reason).
         ISponsor.PaymentContext memory ctx = _bareCtx(senders[0], address(target), 50_000);
         (uint8 reason, ) = _reason(ctx);
         assertEq(reason, policy.REASON_GLOBAL_BUDGET_EXHAUSTED());
@@ -451,9 +443,9 @@ contract StrengthenedScenariosTest is Test {
 
     function test_S7_MicroPoolHeterogeneous() public {
         policy.setVoucherRequired(false);
-        policy.setCooldownSeconds(0);
+        policy.setCooldownEpochs(0);
         policy.setBreakerThreshold(0);
-        policy.setGlobalBudget(400_000); // total pool
+        policy.setGlobalBudget(16 * 100_000); // 100_000 per bucket; senders in buckets 1..5
 
         address[5] memory senders = [
             address(0xB001),
@@ -466,12 +458,12 @@ contract StrengthenedScenariosTest is Test {
         uint256 approved;
         for (uint256 r = 0; r < 3; r++) {
             for (uint256 i = 0; i < 5; i++) {
-                (bool ok) = policy.willPay(_bareCtx(senders[i], address(target), reqGas[i]));
+                (bool ok) = _wp(_bareCtx(senders[i], address(target), reqGas[i]));
                 if (ok) approved++;
             }
         }
-        // Round 1: all 5 (250_000). Round 2: first 3 (370_000). Round 3:
-        // sender 1 fits exactly (400_000). Total: 9 approvals, pool exact.
+        // Per-bucket caps bind: s1 30k x3=90k, s2 40k x2=80k, s3 50k x2=100k,
+        // s4 60k x1, s5 70k x1. Total: 9 approvals, 400_000.
         assertEq(approved, 9, "9 heterogeneous requests fit in a 400_000 pool");
         assertEq(policy.globalGasUsed(), 400_000);
 

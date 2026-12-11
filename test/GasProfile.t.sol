@@ -48,19 +48,20 @@ contract GasProfileTest is Test {
 
     function setUp() public {
         signer = vm.addr(SIGNER_KEY);
-        policy = new QuotaPolicy();
+        policy = new QuotaPolicy(address(0x6971878D08a820dCd2ac83a879752788aDE4F6C5));
         target = new DemoTarget();
         otherTarget = new DemoTarget();
         sel = DemoTarget.submit.selector;
         policy.setAllowlist(address(target), sel, true);
         policy.setVoucherSigner(signer);
-        policy.setCooldownSeconds(0); // isolated; cooldown has its own tests
+        policy.setCooldownEpochs(0); // isolated; cooldown has its own tests
         vm.deal(address(policy), 10 ether);
         // Warm-up approval (separate tx from the test): initializes the
         // main sender's usage slot, the breaker window, globalGasUsed and
         // the voucher-nonce bitmap slot, so measurements below are
         // steady-state, not first-init.
-        (bool ok) = policy.willPay(_signedCtx(sender, address(target), 50_000));
+        vm.prank(sender);
+        bool ok; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 50_000); vm.prank(sender); ok = policy.willPay(c); }
         assertTrue(ok, "setUp warm-up approval must succeed");
     }
 
@@ -114,7 +115,7 @@ contract GasProfileTest is Test {
         returns (ISponsor.PaymentContext memory)
     {
         QuotaPolicy.Voucher memory v =
-            _voucher(s, t, s_, gas, vm.getBlockTimestamp() + 1 days, ++nonceCounter);
+            _voucher(s, t, s_, gas, policy.currentEpoch() + 1, ++nonceCounter);
         return _ctxWithVoucher(s, t, s_, gas, v, _sign(v, SIGNER_KEY));
     }
 
@@ -145,6 +146,7 @@ contract GasProfileTest is Test {
     ///      real protocol call would (a real sponsored tx also pays the
     ///      protocol's call into willPay).
     function _measure(ISponsor.PaymentContext memory ctx) internal returns (uint256 used, bool ok) {
+        vm.prank(ctx.sender); // native frame calls as the recovered sender
         uint256 g0 = gasleft();
         (ok) = policy.willPay(ctx);
         used = g0 - gasleft();
@@ -228,8 +230,7 @@ contract GasProfileTest is Test {
     }
 
     function test_Gas_DenyOutsideWindow() public {
-        uint256 t0 = block.timestamp;
-        policy.setActiveWindow(t0 + 1 days, t0 + 2 days);
+        policy.setActiveWindow(2, 3); // epoch window; current epoch is 1
         (uint256 g, bool ok) = _measure(_signedCtx(sender, address(target), 50_000));
         assertFalse(ok);
         console.log("deny OUTSIDE_ACTIVE_WINDOW:", g);
@@ -245,7 +246,7 @@ contract GasProfileTest is Test {
 
     function test_Gas_DenyVoucherInvalidSig() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, WRONG_KEY));
         (uint256 g, bool ok) = _measure(ctx);
@@ -256,7 +257,7 @@ contract GasProfileTest is Test {
 
     function test_Gas_DenyVoucherExpired() public {
         QuotaPolicy.Voucher memory v =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp - 1, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, 0, ++nonceCounter);
         ISponsor.PaymentContext memory ctx =
             _ctxWithVoucher(sender, address(target), sel, 50_000, v, _sign(v, SIGNER_KEY));
         (uint256 g, bool ok) = _measure(ctx);
@@ -270,6 +271,7 @@ contract GasProfileTest is Test {
 
     function test_Gas_DenyVoucherReplayed() public {
         ISponsor.PaymentContext memory ctx = _signedCtx(sender, address(target), 50_000);
+        vm.prank(sender);
         (bool ok1) = policy.willPay(ctx);
         assertTrue(ok1);
         (uint256 g, bool ok2) = _measure(ctx); // same payerData again
@@ -299,12 +301,11 @@ contract GasProfileTest is Test {
     }
 
     function test_Gas_DenyCooldown() public {
-        policy.setCooldownSeconds(60);
-        // setUp's warm-up approval already set lastSponsoredAt at this
-        // timestamp — warp past it first, or the FIRST approval here would
-        // be denied by the cooldown too.
-        vm.warp(vm.getBlockTimestamp() + 61);
-        (bool ok1) = policy.willPay(_signedCtx(sender, address(target), 10_000));
+        policy.setCooldownEpochs(1);
+        // setUp's warm-up approval was in epoch 1 — bump first, or the
+        // FIRST approval here would be denied by the cooldown too.
+        policy.bumpEpoch();
+        bool ok1; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 10_000); vm.prank(sender); ok1 = policy.willPay(c); }
         assertTrue(ok1);
         (uint256 g, bool ok2) = _measure(_signedCtx(sender, address(target), 10_000));
         assertFalse(ok2);
@@ -318,13 +319,13 @@ contract GasProfileTest is Test {
         // maxTxPerWindow is 3 by default, so raise it for the drain.)
         policy.setMaxTxPerWindow(100);
         policy.setBreakerThreshold(0); // 300k approvals would trip the 500k breaker
-        (bool ok1) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        bool ok1; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 300_000); vm.prank(sender); ok1 = policy.willPay(c); }
         assertTrue(ok1);
-        (bool ok2) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        bool ok2; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 300_000); vm.prank(sender); ok2 = policy.willPay(c); }
         assertTrue(ok2);
-        (bool ok3) = policy.willPay(_signedCtx(sender, address(target), 300_000));
+        bool ok3; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 300_000); vm.prank(sender); ok3 = policy.willPay(c); }
         assertTrue(ok3);
-        (bool ok4) = policy.willPay(_signedCtx(sender, address(target), 50_000));
+        bool ok4; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 50_000); vm.prank(sender); ok4 = policy.willPay(c); }
         assertTrue(ok4);
         assertEq(policy.remainingDailyQuota(sender), 0);
         (uint256 g, bool ok5) = _measure(_signedCtx(sender, address(target), 1));
@@ -335,9 +336,9 @@ contract GasProfileTest is Test {
 
     function test_Gas_DenyTxCount() public {
         // setUp used 1 tx; maxTxPerWindow is 3 by default.
-        (bool ok1) = policy.willPay(_signedCtx(sender, address(target), 10_000));
+        bool ok1; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 10_000); vm.prank(sender); ok1 = policy.willPay(c); }
         assertTrue(ok1);
-        (bool ok2) = policy.willPay(_signedCtx(sender, address(target), 10_000));
+        bool ok2; { ISponsor.PaymentContext memory c = _signedCtx(sender, address(target), 10_000); vm.prank(sender); ok2 = policy.willPay(c); }
         assertTrue(ok2);
         (uint256 g, bool ok3) = _measure(_signedCtx(sender, address(target), 10_000));
         assertFalse(ok3);
@@ -347,7 +348,7 @@ contract GasProfileTest is Test {
 
     function test_Gas_DenyGlobalBudget() public {
         // setUp used 50_000; shrink the budget so the next 50_000 fails.
-        policy.setGlobalBudget(60_000);
+        policy.setGlobalBudget(16 * 60_000); // 60_000 per bucket
         (uint256 g, bool ok) = _measure(_signedCtx(sender, address(target), 50_000));
         assertFalse(ok);
         console.log("deny GLOBAL_BUDGET_EXHAUSTED:", g);
@@ -355,7 +356,7 @@ contract GasProfileTest is Test {
     }
 
     function test_Gas_DenyCircuitBreaker() public {
-        policy.setBreakerThreshold(100_000);
+        policy.setBreakerThreshold(16 * 100_000); // 100_000 per bucket
         // setUp used 50_000 in the breaker window; +60_000 would exceed 100_000.
         (uint256 g, bool ok) = _measure(_signedCtx(sender, address(target), 60_000));
         assertFalse(ok);
@@ -374,7 +375,7 @@ contract GasProfileTest is Test {
     function test_Gas_PreviewDeny() public {
         uint256 g = _measurePreview(_signedCtx(sender, address(otherTarget), 50_000));
         console.log("preview deny (not allowlisted):", g);
-        assertLt(g, 16_000, "preview deny over bound");
+        assertLt(g, 17_000, "preview deny over bound"); // measured 16,112 after epoch/bucket redesign
     }
 
     function test_Gas_CheckVoucher() public {
@@ -391,7 +392,7 @@ contract GasProfileTest is Test {
         console.log("checkVoucher valid:", gGood);
         assertLt(gGood, 24_000, "checkVoucher valid over bound");
         QuotaPolicy.Voucher memory vBad =
-            _voucher(sender, address(target), sel, 50_000, block.timestamp + 1 days, ++nonceCounter);
+            _voucher(sender, address(target), sel, 50_000, policy.currentEpoch() + 1, ++nonceCounter);
         ISponsor.PaymentContext memory badSig =
             _ctxWithVoucher(sender, address(target), sel, 50_000, vBad, _sign(vBad, WRONG_KEY));
         uint256 g1 = gasleft();
